@@ -26,10 +26,29 @@ import (
 
 const source = "herdr-cmd-status"
 
-// Nerd Font terminal and check-circle glyphs, as escapes because private-use characters are invisible in source.
+// The Nerd Font terminal and xmark glyphs, and the done mark that herdr-radar's icon
+// font gives finished agents. Escapes, because private-use characters are invisible in source.
 var tokens = map[string]struct{ name, value string }{
 	"running": {"space_cmd_running", "\uf489"},
-	"done":    {"space_cmd_done", "\uf058"},
+	"done":    {"space_cmd_done", "\ue1c0"},
+	"failed":  {"space_cmd_failed", "\uf00d"},
+}
+
+// exitToken is a pane token with the exit code of the pane's last long run.
+// Herdr Notch polls, so it misses the end mark that the prompt title replaces at once.
+const exitToken = "cmd_exit"
+
+// pulse is half a beat of the running icon, which takes turns with a blank.
+// Herdr Notch pulses its icon at the same rate.
+const pulse = 350 * time.Millisecond
+
+func pulseFrame(frame int) string {
+	if frame%2 == 1 {
+		// The braille blank, because Herdr trims a space to an empty token and
+		// then drops the cell and the separator dot in front of it.
+		return "⠀"
+	}
+	return tokens["running"].value
 }
 
 type config struct {
@@ -154,10 +173,44 @@ func (e env) herdr(args ...string) []byte {
 	return out
 }
 
+// reportToken sets one workspace token over the socket. The pulse writes several
+// times a second, and a CLI call costs a process start each time.
+func (e env) reportToken(ws, name, value string) error {
+	conn, err := net.DialTimeout("unix", e.socketPath, 2*time.Second)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = conn.Close() }()
+	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+	req, _ := json.Marshal(map[string]any{
+		"id":     "pulse",
+		"method": "workspace.report_metadata",
+		"params": map[string]any{"workspace_id": ws, "source": source, "tokens": map[string]string{name: value}},
+	})
+	if _, err := conn.Write(append(req, '\n')); err != nil {
+		return err
+	}
+	line, err := bufio.NewReader(conn).ReadBytes('\n')
+	if err != nil {
+		return err
+	}
+	var reply struct {
+		Error any `json:"error"`
+	}
+	if err := json.Unmarshal(line, &reply); err != nil {
+		return err
+	}
+	if reply.Error != nil {
+		return fmt.Errorf("workspace.report_metadata: %v", reply.Error)
+	}
+	return nil
+}
+
 type workspace struct {
-	ID      string            `json:"workspace_id"`
-	Focused bool              `json:"focused"`
-	Tokens  map[string]string `json:"tokens"`
+	ID        string            `json:"workspace_id"`
+	Focused   bool              `json:"focused"`
+	ActiveTab string            `json:"active_tab_id"`
+	Tokens    map[string]string `json:"tokens"`
 }
 
 type event struct {
@@ -165,10 +218,12 @@ type event struct {
 	Data  *struct {
 		Type        string `json:"type"`
 		WorkspaceID string `json:"workspace_id"`
+		TabID       string `json:"tab_id"`
 		PaneID      string `json:"pane_id"`
 		Pane        *struct {
 			PaneID        string `json:"pane_id"`
 			WorkspaceID   string `json:"workspace_id"`
+			TabID         string `json:"tab_id"`
 			TerminalTitle string `json:"terminal_title"`
 		} `json:"pane"`
 	} `json:"data"`
@@ -205,13 +260,15 @@ func (e env) watch() int {
 	signals := make(chan os.Signal, 1)
 	signal.Notify(signals, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
 
-	// One queue for every CLI call, so a workspace's token changes land in order.
-	calls := make(chan []string, 256)
+	// One queue for every call to Herdr, so a workspace's token changes land in order.
+	// A pulse frame queued after a clear would otherwise bring the icon back.
+	queue := make(chan func(), 256)
 	go func() {
-		for args := range calls {
-			e.herdr(args...)
+		for fn := range queue {
+			fn()
 		}
 	}()
+	call := func(args ...string) { queue <- func() { e.herdr(args...) } }
 	setTokens := func(ws string, set, clear []string) {
 		args := []string{"workspace", "report-metadata", ws, "--source", source}
 		for _, key := range set {
@@ -220,7 +277,7 @@ func (e env) watch() int {
 		for _, key := range clear {
 			args = append(args, "--clear-token", tokens[key].name)
 		}
-		calls <- args
+		call(args...)
 	}
 
 	var workspaces []workspace
@@ -234,23 +291,26 @@ func (e env) watch() int {
 	} else {
 		workspaces = list.Result.Workspaces
 	}
-	var focused string
+	var focused, focusedTab string
 	var done []string
 	for _, ws := range workspaces {
 		// A watcher that died mid-run left its running icons behind.
 		if ws.Tokens[tokens["running"].name] != "" {
 			setTokens(ws.ID, nil, []string{"running"})
 		}
-		if ws.Tokens[tokens["done"].name] != "" {
+		if ws.Tokens[tokens["done"].name] != "" || ws.Tokens[tokens["failed"].name] != "" {
 			done = append(done, ws.ID)
 		}
 		if ws.Focused {
-			focused = ws.ID
+			focused, focusedTab = ws.ID, ws.ActiveTab
 		}
 	}
 
 	cfg := loadConfig()
 	fired := make(chan func())
+	ticker := time.NewTicker(pulse)
+	defer ticker.Stop()
+	frame := 0
 	tracker := NewTracker(TrackerConfig{
 		Delay:  time.Duration(cfg.DelaySeconds * float64(time.Second)),
 		Skip:   cfg.Skip,
@@ -260,12 +320,19 @@ func (e env) watch() int {
 		},
 		Tokens: setTokens,
 		Notification: func(title, body string) {
-			calls <- []string{"notification", "show", textArg(title), "--body", textArg(truncate(body, 120)), "--sound", "done"}
+			call("notification", "show", textArg(title), "--body", textArg(truncate(body, 120)), "--sound", "done")
+		},
+		Exit: func(pane string, code int) {
+			if code == noCode {
+				call("pane", "report-metadata", pane, "--source", source, "--clear-token", exitToken)
+			} else {
+				call("pane", "report-metadata", pane, "--source", source, "--token", exitToken+"="+strconv.Itoa(code))
+			}
 		},
 		Done: done,
 	})
 	if focused != "" {
-		tracker.Focused(focused)
+		tracker.Focused(focused, focusedTab)
 	}
 
 	conn, err := net.Dial("unix", e.socketPath)
@@ -278,7 +345,7 @@ func (e env) watch() int {
 		"id":     "watch",
 		"method": "events.subscribe",
 		"params": map[string]any{"subscriptions": []map[string]string{
-			{"type": "pane.updated"}, {"type": "pane.closed"}, {"type": "workspace.focused"},
+			{"type": "pane.updated"}, {"type": "pane.closed"}, {"type": "tab.closed"}, {"type": "tab.focused"}, {"type": "workspace.closed"},
 		}},
 	})
 	if _, err := conn.Write(append(subscribe, '\n')); err != nil {
@@ -311,6 +378,22 @@ func (e env) watch() int {
 		select {
 		case fn := <-fired:
 			fn()
+		case <-ticker.C:
+			running := tracker.Running()
+			// A slow server backs the queue up. Dropping frames keeps the token changes moving.
+			if len(running) == 0 || len(queue) > cap(queue)/2 {
+				frame = 0
+				continue
+			}
+			frame++
+			value := pulseFrame(frame)
+			for _, ws := range running {
+				queue <- func() {
+					if err := e.reportToken(ws, tokens["running"].name, value); err != nil {
+						log.Printf("pulse: %v", err)
+					}
+				}
+			}
 		case ev := <-events:
 			if ev.Error != nil {
 				log.Printf("subscription error: %v", ev.Error)
@@ -338,7 +421,7 @@ func handle(tracker *Tracker, ev event) {
 	switch d.Type {
 	case "pane_updated":
 		if d.Pane != nil {
-			tracker.Title(d.Pane.PaneID, d.Pane.WorkspaceID, d.Pane.TerminalTitle)
+			tracker.Title(d.Pane.PaneID, d.Pane.WorkspaceID, d.Pane.TabID, d.Pane.TerminalTitle)
 		}
 	case "pane_closed":
 		id := d.PaneID
@@ -346,8 +429,12 @@ func handle(tracker *Tracker, ev event) {
 			id = d.Pane.PaneID
 		}
 		tracker.PaneClosed(id)
-	case "workspace_focused":
-		tracker.Focused(d.WorkspaceID)
+	case "workspace_closed":
+		tracker.WorkspaceClosed(d.WorkspaceID)
+	case "tab_closed":
+		tracker.TabClosed(d.WorkspaceID, d.TabID)
+	case "tab_focused":
+		tracker.Focused(d.WorkspaceID, d.TabID)
 	}
 }
 

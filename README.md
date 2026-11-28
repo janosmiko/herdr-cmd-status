@@ -2,21 +2,22 @@
 
 A [Herdr](https://herdr.dev) plugin that shows long shell commands in the Spaces sidebar:
 
-- **Running**: a command that runs longer than 5 seconds (configurable) shows a terminal icon.
-- **Finished**: a check icon replaces it when the command ends in a workspace that you do not look at. Selecting the workspace clears it.
+- **Running**: a command that runs longer than 5 seconds (configurable) shows a pulsing terminal icon.
+- **Finished**: the done mark of finished agents replaces it when the command ends in a tab that you do not look at. A failed command gets a red cross. Selecting each finished tab clears the mark.
 - **Notification**: Herdr shows one at the same time, with the exit code if the command failed.
 
 It works for local shells, over `ssh`, and inside VMs such as Lima.
 
 ## How it works
 
-The shell writes a mark into the terminal title when a command starts (`⏵ make build`) and when it ends (`⏹ 0 ~/project`). Herdr reads terminal titles from every pane, also through `ssh`. A small watcher process reads the title changes from Herdr's event stream and sets two workspace tokens.
+The shell writes a mark into the terminal title when a command starts (`⏵ make build`) and when it ends (`⏹ 0 ~/project`). Herdr reads terminal titles from every pane, also through `ssh`. A small watcher process reads the title changes from Herdr's event stream and sets three workspace tokens. It also sets the pane token `cmd_exit` to the exit code of the pane's last long command, for [Herdr Notch](https://github.com/advpropsys/herdr-notch).
 
 ## Requirements
 
 - Herdr 0.9.5 or later
 - macOS or Linux, on x86_64 or arm64. On other machines, Go 1.22 or later to build from source
-- A Nerd Font in the terminal, for the icons
+- A Nerd Font in the terminal, for the running icon and the cross
+- The icon font that [herdr-radar](https://github.com/hhdebb/herdr-radar) installs, for the done mark
 - zsh, or bash 4.4 or later, on each machine that runs commands
 
 ## Install
@@ -27,7 +28,7 @@ The shell writes a mark into the terminal title when a command starts (`⏵ make
    herdr plugin install janosmiko/herdr-cmd-status
    ```
 
-2. Add the two cells to the Spaces row in `~/.config/herdr/config.toml`, where you want the icons:
+2. Add the three cells to the Spaces row in `~/.config/herdr/config.toml`, where you want the icons:
 
    ```toml
    [ui.sidebar.spaces]
@@ -35,6 +36,7 @@ The shell writes a mark into the terminal title when a command starts (`⏵ make
      "state_icon",
      { token = "$space_cmd_running", fg = "#c78a1f", bold = true },
      { token = "$space_cmd_done", fg = "#4c9a5a", bold = true },
+     { token = "$space_cmd_failed", fg = "#c04a4a", bold = true },
      "workspace",
    ]]
    ```

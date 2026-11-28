@@ -52,6 +52,9 @@ func setup(t *testing.T, change func(*TrackerConfig)) *harness {
 		Notification: func(title, body string) {
 			h.actions = append(h.actions, fmt.Sprintf("notify %s: %s", title, body))
 		},
+		Exit: func(pane string, code int) {
+			h.actions = append(h.actions, fmt.Sprintf("exit %s %d", pane, code))
+		},
 	}
 	if change != nil {
 		change(&cfg)
@@ -99,8 +102,8 @@ func TestParseTitle(t *testing.T) {
 
 func TestShortCommandEmitsNothing(t *testing.T) {
 	h := setup(t, nil)
-	h.tracker.Title("w1:p1", "w1", run("ls -la"))
-	h.tracker.Title("w1:p1", "w1", done(0))
+	h.tracker.Title("w1:p1", "w1", "w1:t1", run("ls -la"))
+	h.tracker.Title("w1:p1", "w1", "w1:t1", done(0))
 	if len(h.clock.pending) != 0 {
 		t.Errorf("timer still pending")
 	}
@@ -109,89 +112,137 @@ func TestShortCommandEmitsNothing(t *testing.T) {
 
 func TestLongCommandRunsThenFinishes(t *testing.T) {
 	h := setup(t, nil)
-	h.tracker.Focused("w9")
+	h.tracker.Focused("w9", "w9:t1")
 	h.take()
-	h.tracker.Title("w1:p1", "w1", run("make build"))
+	h.tracker.Title("w1:p1", "w1", "w1:t1", run("make build"))
 	h.clock.fire()
-	h.expect(t, "tokens w1 set=running clear=done")
-	h.tracker.Title("w1:p1", "w1", done(0))
-	h.expect(t, "tokens w1 set=done clear=running", "notify make done: make build")
+	h.expect(t, "tokens w1 set=running clear=done,failed")
+	h.tracker.Title("w1:p1", "w1", "w1:t1", done(0))
+	h.expect(t, "tokens w1 set=done clear=running,failed", "exit w1:p1 0", "notify make done: make build")
 }
 
 func TestFailedCommandNotification(t *testing.T) {
 	h := setup(t, nil)
-	h.tracker.Title("w1:p1", "w1", run("npm test"))
+	h.tracker.Title("w1:p1", "w1", "w1:t1", run("npm test"))
 	h.clock.fire()
 	h.take()
-	h.tracker.Title("w1:p1", "w1", done(2))
-	h.expect(t, "tokens w1 set=done clear=running", "notify npm failed (exit 2): npm test")
+	h.tracker.Title("w1:p1", "w1", "w1:t1", done(2))
+	h.expect(t, "tokens w1 set=failed clear=running,done", "exit w1:p1 2", "notify npm failed (exit 2): npm test")
 }
 
 func TestOtherTitleEndsRunWithUnknownCode(t *testing.T) {
 	h := setup(t, nil)
-	h.tracker.Title("w1:p1", "w1", run("make"))
+	h.tracker.Title("w1:p1", "w1", "w1:t1", run("make"))
 	h.clock.fire()
 	h.take()
-	h.tracker.Title("w1:p1", "w1", "user@host: ~")
-	h.expect(t, "tokens w1 set=done clear=running", "notify make finished: make")
+	h.tracker.Title("w1:p1", "w1", "w1:t1", "user@host: ~")
+	h.expect(t, "tokens w1 set=done clear=running,failed", "exit w1:p1 -1", "notify make finished: make")
 }
 
-func TestFocusedWorkspaceGetsNoDoneIcon(t *testing.T) {
+func TestOtherTabOfFocusedWorkspaceGetsDoneIcon(t *testing.T) {
 	h := setup(t, nil)
-	h.tracker.Focused("w1")
-	h.tracker.Title("w1:p1", "w1", run("make"))
+	h.tracker.Focused("w1", "w1:t1")
+	h.tracker.Title("w1:p2", "w1", "w1:t2", run("sleep 10"))
 	h.clock.fire()
 	h.take()
-	h.tracker.Title("w1:p1", "w1", done(0))
-	h.expect(t, "tokens w1 set= clear=running")
-}
-
-func TestFocusedFinishWithOtherPaneRunningEmitsNothing(t *testing.T) {
-	h := setup(t, nil)
-	h.tracker.Focused("w1")
-	h.tracker.Title("w1:p1", "w1", run("make a"))
-	h.tracker.Title("w1:p2", "w1", run("make b"))
-	h.clock.fire()
-	h.take()
-	h.tracker.Title("w1:p1", "w1", done(0))
+	h.tracker.Title("w1:p2", "w1", "w1:t2", done(1))
+	h.expect(t, "tokens w1 set=failed clear=running,done", "exit w1:p2 1", "notify sleep failed (exit 1): sleep 10")
+	// Another tab of the workspace leaves the mark. The command's own tab clears it.
+	h.tracker.Focused("w1", "w1:t3")
 	h.expect(t)
+	h.tracker.Focused("w1", "w1:t2")
+	h.expect(t, "tokens w1 set= clear=done,failed")
+}
+
+func TestDoneIconStaysUntilEveryFinishedTabIsSeen(t *testing.T) {
+	h := setup(t, nil)
+	h.tracker.Focused("w9", "w9:t1")
+	h.tracker.Title("w1:p1", "w1", "w1:t1", run("make a"))
+	h.tracker.Title("w1:p2", "w1", "w1:t2", run("make b"))
+	h.clock.fire()
+	h.tracker.Title("w1:p1", "w1", "w1:t1", done(0))
+	h.tracker.Title("w1:p2", "w1", "w1:t2", done(0))
+	h.take()
+	h.tracker.Focused("w1", "w1:t1")
+	h.expect(t)
+	h.tracker.Focused("w1", "w1:t2")
+	h.expect(t, "tokens w1 set= clear=done,failed")
+}
+
+func TestFocusedTabGetsNoDoneIcon(t *testing.T) {
+	h := setup(t, nil)
+	h.tracker.Focused("w1", "w1:t1")
+	h.tracker.Title("w1:p1", "w1", "w1:t1", run("make"))
+	h.clock.fire()
+	h.take()
+	h.tracker.Title("w1:p1", "w1", "w1:t1", done(0))
+	h.expect(t, "tokens w1 set= clear=running", "exit w1:p1 0")
+}
+
+func TestFocusedFinishWithOtherPaneRunningKeepsTokens(t *testing.T) {
+	h := setup(t, nil)
+	h.tracker.Focused("w1", "w1:t1")
+	h.tracker.Title("w1:p1", "w1", "w1:t1", run("make a"))
+	h.tracker.Title("w1:p2", "w1", "w1:t1", run("make b"))
+	h.clock.fire()
+	h.take()
+	h.tracker.Title("w1:p1", "w1", "w1:t1", done(0))
+	h.expect(t, "exit w1:p1 0")
 }
 
 func TestFocusClearsDoneIconOnce(t *testing.T) {
 	h := setup(t, nil)
-	h.tracker.Title("w1:p1", "w1", run("make"))
+	h.tracker.Title("w1:p1", "w1", "w1:t1", run("make"))
 	h.clock.fire()
-	h.tracker.Title("w1:p1", "w1", done(0))
+	h.tracker.Title("w1:p1", "w1", "w1:t1", done(0))
 	h.take()
-	h.tracker.Focused("w1")
-	h.tracker.Focused("w2")
-	h.tracker.Focused("w1")
-	h.expect(t, "tokens w1 set= clear=done")
+	h.tracker.Focused("w1", "w1:t1")
+	h.tracker.Focused("w2", "w2:t1")
+	h.tracker.Focused("w1", "w1:t1")
+	h.expect(t, "tokens w1 set= clear=done,failed")
 }
 
 func TestDoneIconFromEarlierWatcherClearsOnFocus(t *testing.T) {
 	h := setup(t, func(c *TrackerConfig) { c.Done = []string{"w3"} })
-	h.tracker.Focused("w3")
-	h.expect(t, "tokens w3 set= clear=done")
+	h.tracker.Focused("w3", "w3:t1")
+	h.expect(t, "tokens w3 set= clear=done,failed")
 }
 
 func TestRunningIconStaysWhileAnotherPaneRuns(t *testing.T) {
 	h := setup(t, nil)
-	h.tracker.Title("w1:p1", "w1", run("make a"))
-	h.tracker.Title("w1:p2", "w1", run("make b"))
+	h.tracker.Title("w1:p1", "w1", "w1:t1", run("make a"))
+	h.tracker.Title("w1:p2", "w1", "w1:t1", run("make b"))
 	h.clock.fire()
 	h.take()
-	h.tracker.Title("w1:p1", "w1", done(0))
-	h.expect(t, "tokens w1 set=done clear=", "notify make done: make a")
-	h.tracker.Title("w1:p2", "w1", done(0))
-	h.expect(t, "tokens w1 set=done clear=running", "notify make done: make b")
+	h.tracker.Title("w1:p1", "w1", "w1:t1", done(0))
+	h.expect(t, "tokens w1 set=done clear=failed", "exit w1:p1 0", "notify make done: make a")
+	h.tracker.Title("w1:p2", "w1", "w1:t1", done(1))
+	h.expect(t, "tokens w1 set=failed clear=running,done", "exit w1:p2 1", "notify make failed (exit 1): make b")
+}
+
+func TestRunningListsWorkspacesWithALongRun(t *testing.T) {
+	h := setup(t, nil)
+	h.tracker.Title("w2:p1", "w2", "w2:t1", run("make a"))
+	h.tracker.Title("w1:p1", "w1", "w1:t1", run("make b"))
+	h.tracker.Title("w3:p1", "w3", "w3:t1", run("go test"))
+	if got := h.tracker.Running(); len(got) != 0 {
+		t.Errorf("Running() before the delay = %q, want none", got)
+	}
+	h.clock.fire()
+	if got := h.tracker.Running(); !slices.Equal(got, []string{"w1", "w2", "w3"}) {
+		t.Errorf("Running() = %q", got)
+	}
+	h.tracker.Title("w2:p1", "w2", "w2:t1", done(0))
+	if got := h.tracker.Running(); !slices.Equal(got, []string{"w1", "w3"}) {
+		t.Errorf("Running() after w2 finished = %q", got)
+	}
 }
 
 func TestSkippedCommandsAreNotTracked(t *testing.T) {
 	h := setup(t, nil)
-	h.tracker.Title("w1:p1", "w1", run("nvim foo"))
-	h.tracker.Title("w1:p2", "w1", run("/usr/bin/ssh host"))
-	h.tracker.Title("w1:p3", "w1", run("claude-work --resume"))
+	h.tracker.Title("w1:p1", "w1", "w1:t1", run("nvim foo"))
+	h.tracker.Title("w1:p2", "w1", "w1:t1", run("/usr/bin/ssh host"))
+	h.tracker.Title("w1:p3", "w1", "w1:t1", run("claude-work --resume"))
 	if len(h.clock.pending) != 0 {
 		t.Errorf("skipped command started a timer")
 	}
@@ -200,19 +251,19 @@ func TestSkippedCommandsAreNotTracked(t *testing.T) {
 
 func TestSkippedCommandEndsRunInProgress(t *testing.T) {
 	h := setup(t, nil)
-	h.tracker.Title("w1:p1", "w1", run("make"))
+	h.tracker.Title("w1:p1", "w1", "w1:t1", run("make"))
 	h.clock.fire()
 	h.take()
-	h.tracker.Title("w1:p1", "w1", run("ssh host"))
-	h.expect(t, "tokens w1 set=done clear=running", "notify make finished: make")
+	h.tracker.Title("w1:p1", "w1", "w1:t1", run("ssh host"))
+	h.expect(t, "tokens w1 set=done clear=running,failed", "exit w1:p1 -1", "notify make finished: make")
 }
 
 func TestRepeatedRunTitleDoesNotRestart(t *testing.T) {
 	h := setup(t, nil)
-	h.tracker.Title("w1:p1", "w1", run("make"))
+	h.tracker.Title("w1:p1", "w1", "w1:t1", run("make"))
 	h.clock.fire()
 	h.take()
-	h.tracker.Title("w1:p1", "w1", run("make"))
+	h.tracker.Title("w1:p1", "w1", "w1:t1", run("make"))
 	if len(h.clock.pending) != 0 {
 		t.Errorf("repeated title started a timer")
 	}
@@ -221,31 +272,61 @@ func TestRepeatedRunTitleDoesNotRestart(t *testing.T) {
 
 func TestClosedPaneDropsRunQuietly(t *testing.T) {
 	h := setup(t, nil)
-	h.tracker.Title("w1:p1", "w1", run("make"))
+	h.tracker.Title("w1:p1", "w1", "w1:t1", run("make"))
 	h.clock.fire()
 	h.take()
 	h.tracker.PaneClosed("w1:p1")
 	h.expect(t, "tokens w1 set= clear=running")
 }
 
-func TestNotifyOff(t *testing.T) {
-	h := setup(t, func(c *TrackerConfig) { c.Notify = false })
-	h.tracker.Title("w1:p1", "w1", run("make"))
+func TestClosedWorkspaceDropsItsRunsWithoutCalls(t *testing.T) {
+	h := setup(t, nil)
+	h.tracker.Title("w1:p1", "w1", "w1:t1", run("make"))
 	h.clock.fire()
 	h.take()
-	h.tracker.Title("w1:p1", "w1", done(0))
-	h.expect(t, "tokens w1 set=done clear=running")
+	h.tracker.WorkspaceClosed("w1")
+	h.expect(t)
+	if got := h.tracker.Running(); len(got) != 0 {
+		t.Errorf("Running() = %q, want none", got)
+	}
+}
+
+// Herdr sends only tab_closed for the panes of a closed tab.
+func TestClosedTabDropsItsRunsAndItsDoneIcon(t *testing.T) {
+	h := setup(t, nil)
+	h.tracker.Focused("w9", "w9:t1")
+	h.tracker.Title("w1:p1", "w1", "w1:t1", run("make a"))
+	h.tracker.Title("w1:p2", "w1", "w1:t2", run("make b"))
+	h.tracker.Title("w1:p3", "w1", "w1:t3", run("make c"))
+	h.clock.fire()
+	h.tracker.Title("w1:p3", "w1", "w1:t3", done(0))
+	h.take()
+	h.tracker.TabClosed("w1", "w1:t1")
+	h.expect(t)
+	h.tracker.TabClosed("w1", "w1:t2")
+	h.expect(t, "tokens w1 set= clear=running")
+	h.tracker.TabClosed("w1", "w1:t3")
+	h.expect(t, "tokens w1 set= clear=done,failed")
+}
+
+func TestNotifyOff(t *testing.T) {
+	h := setup(t, func(c *TrackerConfig) { c.Notify = false })
+	h.tracker.Title("w1:p1", "w1", "w1:t1", run("make"))
+	h.clock.fire()
+	h.take()
+	h.tracker.Title("w1:p1", "w1", "w1:t1", done(0))
+	h.expect(t, "tokens w1 set=done clear=running,failed", "exit w1:p1 0")
 }
 
 // A timer that fires after its run ended must not show the running icon.
 func TestStaleTimerIsIgnored(t *testing.T) {
 	h := setup(t, nil)
-	h.tracker.Title("w1:p1", "w1", run("make"))
+	h.tracker.Title("w1:p1", "w1", "w1:t1", run("make"))
 	var stale func()
 	for _, fn := range h.clock.pending {
 		stale = fn
 	}
-	h.tracker.Title("w1:p1", "w1", done(0))
+	h.tracker.Title("w1:p1", "w1", "w1:t1", done(0))
 	stale()
 	h.expect(t)
 }

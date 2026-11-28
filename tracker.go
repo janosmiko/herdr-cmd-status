@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -75,12 +76,15 @@ type TrackerConfig struct {
 	After        func(d time.Duration, fn func()) (stop func() bool)
 	Tokens       func(workspace string, set, clear []string)
 	Notification func(title, body string)
-	// Done lists the workspaces that already show the finished icon.
+	// Exit reports how a long run of a pane ended, noCode when unknown. Herdr Notch reads it.
+	Exit func(pane string, code int)
+	// Done lists the workspaces that already show a finished icon.
 	Done []string
 }
 
 type pane struct {
 	workspace string
+	tab       string
 	command   string
 	name      string
 	stop      func() bool // nil once the delay has passed
@@ -93,9 +97,10 @@ type Tracker struct {
 	cfg     TrackerConfig
 	panes   map[string]*pane
 	running map[string]map[string]bool // workspace -> pane IDs
-	// Lets a workspace switch skip the CLI call when there is no icon to clear.
-	done    map[string]bool
-	focused string
+	// workspace -> tabs with a finished run that you did not see yet. The tab ""
+	// stands for any tab, because an earlier watcher's icons have no tab.
+	done    map[string]map[string]bool
+	focused string // tab
 }
 
 // NewTracker returns a Tracker for cfg.
@@ -104,10 +109,10 @@ func NewTracker(cfg TrackerConfig) *Tracker {
 		cfg:     cfg,
 		panes:   map[string]*pane{},
 		running: map[string]map[string]bool{},
-		done:    map[string]bool{},
+		done:    map[string]map[string]bool{},
 	}
 	for _, ws := range cfg.Done {
-		t.done[ws] = true
+		t.done[ws] = map[string]bool{"": true}
 	}
 	return t
 }
@@ -121,12 +126,12 @@ func (t *Tracker) skipped(name string) bool {
 	return false
 }
 
-func (t *Tracker) start(paneID, workspace, command string) {
+func (t *Tracker) start(paneID, workspace, tab, command string) {
 	name := commandName(command)
 	if name == "" || t.skipped(name) {
 		return
 	}
-	p := &pane{workspace: workspace, command: command, name: name}
+	p := &pane{workspace: workspace, tab: tab, command: command, name: name}
 	p.stop = t.cfg.After(t.cfg.Delay, func() {
 		// The timer can fire after its run ended, when stop came too late.
 		if t.panes[paneID] != p || p.stop == nil {
@@ -138,7 +143,7 @@ func (t *Tracker) start(paneID, workspace, command string) {
 		}
 		t.running[workspace][paneID] = true
 		delete(t.done, workspace)
-		t.cfg.Tokens(workspace, []string{"running"}, []string{"done"})
+		t.cfg.Tokens(workspace, []string{"running"}, []string{"done", "failed"})
 	})
 	t.panes[paneID] = p
 }
@@ -161,14 +166,25 @@ func (t *Tracker) finish(paneID string, code int, quiet bool) {
 		delete(t.running, p.workspace)
 		clear = []string{"running"}
 	}
-	showDone := !quiet && p.workspace != t.focused
+	showDone := !quiet && p.tab != t.focused
 	var tokens []string
 	if showDone {
-		t.done[p.workspace] = true
-		tokens = []string{"done"}
+		if t.done[p.workspace] == nil {
+			t.done[p.workspace] = map[string]bool{}
+		}
+		t.done[p.workspace][p.tab] = true
+		mark, other := "done", "failed"
+		if code > 0 {
+			mark, other = "failed", "done"
+		}
+		tokens = []string{mark}
+		clear = append(clear, other)
 	}
 	if showDone || len(clear) > 0 {
 		t.cfg.Tokens(p.workspace, tokens, clear)
+	}
+	if !quiet {
+		t.cfg.Exit(paneID, code)
 	}
 	if showDone && t.cfg.Notify {
 		t.cfg.Notification(finishTitle(p.name, code), p.command)
@@ -176,7 +192,7 @@ func (t *Tracker) finish(paneID string, code int, quiet bool) {
 }
 
 // Title handles a new terminal title of a pane.
-func (t *Tracker) Title(paneID, workspace, title string) {
+func (t *Tracker) Title(paneID, workspace, tab, title string) {
 	parsed := parseTitle(title)
 	switch parsed.kind {
 	case titleRun:
@@ -184,7 +200,7 @@ func (t *Tracker) Title(paneID, workspace, title string) {
 			return
 		}
 		t.finish(paneID, noCode, false)
-		t.start(paneID, workspace, parsed.command)
+		t.start(paneID, workspace, tab, parsed.command)
 	case titleDone:
 		t.finish(paneID, parsed.code, false)
 	default:
@@ -197,11 +213,58 @@ func (t *Tracker) PaneClosed(paneID string) {
 	t.finish(paneID, noCode, true)
 }
 
-// Focused handles a workspace switch.
-func (t *Tracker) Focused(workspace string) {
-	t.focused = workspace
-	if t.done[workspace] {
+// TabClosed drops the runs of a closed tab, and its done icon, which no tab can clear now.
+// Herdr sends no pane_closed for the panes of a closed tab.
+func (t *Tracker) TabClosed(workspace, tab string) {
+	for id, p := range t.panes {
+		if p.tab == tab {
+			t.finish(id, noCode, true)
+		}
+	}
+	if tabs := t.done[workspace]; tabs[tab] {
+		delete(tabs, tab)
+		if len(tabs) == 0 {
+			delete(t.done, workspace)
+			t.cfg.Tokens(workspace, nil, []string{"done", "failed"})
+		}
+	}
+}
+
+// WorkspaceClosed forgets a closed workspace. Its tokens went with it, so there is nothing to clear.
+func (t *Tracker) WorkspaceClosed(workspace string) {
+	for id, p := range t.panes {
+		if p.workspace == workspace {
+			if p.stop != nil {
+				p.stop()
+			}
+			delete(t.panes, id)
+		}
+	}
+	delete(t.running, workspace)
+	delete(t.done, workspace)
+}
+
+// Running returns the workspaces that show the running icon, sorted.
+func (t *Tracker) Running() []string {
+	ws := make([]string, 0, len(t.running))
+	for id := range t.running {
+		ws = append(ws, id)
+	}
+	slices.Sort(ws)
+	return ws
+}
+
+// Focused handles a tab switch, which Herdr also sends for a workspace switch.
+func (t *Tracker) Focused(workspace, tab string) {
+	t.focused = tab
+	tabs := t.done[workspace]
+	if !tabs[tab] && !tabs[""] {
+		return
+	}
+	delete(tabs, tab)
+	delete(tabs, "")
+	if len(tabs) == 0 {
 		delete(t.done, workspace)
-		t.cfg.Tokens(workspace, nil, []string{"done"})
+		t.cfg.Tokens(workspace, nil, []string{"done", "failed"})
 	}
 }

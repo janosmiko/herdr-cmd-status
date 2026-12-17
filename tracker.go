@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"log"
 	"path"
 	"slices"
 	"strconv"
@@ -113,6 +114,7 @@ func NewTracker(cfg TrackerConfig) *Tracker {
 	}
 	for _, ws := range cfg.Done {
 		t.done[ws] = map[string]bool{"": true}
+		log.Printf("done: adopt ws=%s", ws)
 	}
 	return t
 }
@@ -142,6 +144,9 @@ func (t *Tracker) start(paneID, workspace, tab, command string) {
 			t.running[workspace] = map[string]bool{}
 		}
 		t.running[workspace][paneID] = true
+		if len(t.done[workspace]) > 0 {
+			log.Printf("done: run clear ws=%s held=%v", workspace, t.done[workspace])
+		}
 		delete(t.done, workspace)
 		t.cfg.Tokens(workspace, []string{"running"}, []string{"done", "failed"})
 	})
@@ -173,6 +178,7 @@ func (t *Tracker) finish(paneID string, code int, quiet bool) {
 			t.done[p.workspace] = map[string]bool{}
 		}
 		t.done[p.workspace][p.tab] = true
+		log.Printf("done: set ws=%s tab=%q pane=%s cmd=%q code=%d focused=%q", p.workspace, p.tab, paneID, p.name, code, t.focused)
 		mark, other := "done", "failed"
 		if code > 0 {
 			mark, other = "failed", "done"
@@ -222,6 +228,7 @@ func (t *Tracker) TabClosed(workspace, tab string) {
 		}
 	}
 	if tabs := t.done[workspace]; tabs[tab] {
+		log.Printf("done: tab closed ws=%s tab=%q left=%v", workspace, tab, tabs)
 		delete(tabs, tab)
 		if len(tabs) == 0 {
 			delete(t.done, workspace)
@@ -259,8 +266,12 @@ func (t *Tracker) Focused(workspace, tab string) {
 	t.focused = tab
 	tabs := t.done[workspace]
 	if !tabs[tab] && !tabs[""] {
+		if len(tabs) > 0 {
+			log.Printf("done: focus kept ws=%s tab=%q held=%v", workspace, tab, tabs)
+		}
 		return
 	}
+	log.Printf("done: focus clear ws=%s tab=%q held=%v", workspace, tab, tabs)
 	delete(tabs, tab)
 	delete(tabs, "")
 	if len(tabs) == 0 {

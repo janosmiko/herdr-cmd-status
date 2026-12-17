@@ -34,9 +34,12 @@ var tokens = map[string]struct{ name, value string }{
 	"failed":  {"space_cmd_failed", "\uf00d"},
 }
 
-// exitToken is a pane token with the exit code of the pane's last long run.
-// Herdr Notch polls, so it misses the end mark that the prompt title replaces at once.
-const exitToken = "cmd_exit"
+const (
+	// exitToken is a pane token with the exit code of the pane's last long run.
+	// Herdr Notch polls, so it misses the end mark that the prompt title replaces at once.
+	exitToken  = "cmd_exit"
+	stateToken = "cmd_state"
+)
 
 // pulse is half a beat of the running icon, which takes turns with a blank.
 // Herdr Notch pulses its icon at the same rate.
@@ -305,6 +308,23 @@ func (e env) watch() int {
 			focused, focusedTab = ws.ID, ws.ActiveTab
 		}
 	}
+	// A watcher that died left pane states that no tracker entry clears.
+	var paneList struct {
+		Result struct {
+			Panes []struct {
+				ID     string            `json:"pane_id"`
+				Tokens map[string]string `json:"tokens"`
+			} `json:"panes"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(e.herdr("pane", "list"), &paneList); err != nil {
+		log.Printf("cannot read pane list: %v", err)
+	}
+	for _, p := range paneList.Result.Panes {
+		if p.Tokens[stateToken] != "" {
+			call("pane", "report-metadata", p.ID, "--source", source, "--clear-token", stateToken)
+		}
+	}
 
 	cfg := loadConfig()
 	fired := make(chan func())
@@ -327,6 +347,13 @@ func (e env) watch() int {
 				call("pane", "report-metadata", pane, "--source", source, "--clear-token", exitToken)
 			} else {
 				call("pane", "report-metadata", pane, "--source", source, "--token", exitToken+"="+strconv.Itoa(code))
+			}
+		},
+		PaneState: func(pane, state string) {
+			if state == "" {
+				call("pane", "report-metadata", pane, "--source", source, "--clear-token", stateToken)
+			} else {
+				call("pane", "report-metadata", pane, "--source", source, "--token", stateToken+"="+state)
 			}
 		},
 		Done: done,

@@ -36,6 +36,7 @@ type harness struct {
 	tracker *Tracker
 	clock   *fakeClock
 	actions []string
+	states  []string
 }
 
 func setup(t *testing.T, change func(*TrackerConfig)) *harness {
@@ -54,6 +55,9 @@ func setup(t *testing.T, change func(*TrackerConfig)) *harness {
 		},
 		Exit: func(pane string, code int) {
 			h.actions = append(h.actions, fmt.Sprintf("exit %s %d", pane, code))
+		},
+		PaneState: func(pane, state string) {
+			h.states = append(h.states, pane+"="+state)
 		},
 	}
 	if change != nil {
@@ -329,4 +333,105 @@ func TestStaleTimerIsIgnored(t *testing.T) {
 	h.tracker.Title("w1:p1", "w1", "w1:t1", done(0))
 	stale()
 	h.expect(t)
+}
+
+func (h *harness) expectStates(t *testing.T, want ...string) {
+	t.Helper()
+	got := h.states
+	h.states = nil
+	if !slices.Equal(got, want) {
+		t.Errorf("pane states:\n got %q\nwant %q", got, want)
+	}
+}
+
+func TestPaneStateFollowsALongRunUntilItsTabIsSeen(t *testing.T) {
+	h := setup(t, nil)
+	h.tracker.Focused("w1", "w1:t1")
+	h.tracker.Title("w1:p2", "w1", "w1:t2", run("make"))
+	h.expectStates(t)
+	h.clock.fire()
+	h.expectStates(t, "w1:p2=running")
+	h.tracker.Title("w1:p2", "w1", "w1:t2", done(2))
+	h.expectStates(t, "w1:p2=failed")
+	h.tracker.Focused("w1", "w1:t3")
+	h.expectStates(t)
+	h.tracker.Focused("w1", "w1:t2")
+	h.expectStates(t, "w1:p2=")
+	h.tracker.Focused("w1", "w1:t2")
+	h.expectStates(t)
+}
+
+func TestPaneStateOfAFinishInTheFocusedTabClearsAtOnce(t *testing.T) {
+	h := setup(t, nil)
+	h.tracker.Focused("w1", "w1:t1")
+	h.tracker.Title("w1:p1", "w1", "w1:t1", run("make"))
+	h.clock.fire()
+	h.tracker.Title("w1:p1", "w1", "w1:t1", done(0))
+	h.expectStates(t, "w1:p1=running", "w1:p1=")
+}
+
+func TestShortRunSetsNoPaneState(t *testing.T) {
+	h := setup(t, nil)
+	h.tracker.Title("w1:p1", "w1", "w1:t1", run("ls"))
+	h.tracker.Title("w1:p1", "w1", "w1:t1", done(0))
+	h.expectStates(t)
+}
+
+func TestNewRunReplacesTheDonePaneState(t *testing.T) {
+	h := setup(t, nil)
+	h.tracker.Focused("w9", "w9:t1")
+	h.tracker.Title("w1:p1", "w1", "w1:t1", run("make a"))
+	h.clock.fire()
+	h.tracker.Title("w1:p1", "w1", "w1:t1", done(0))
+	h.tracker.Title("w1:p1", "w1", "w1:t1", run("make b"))
+	h.clock.fire()
+	h.expectStates(t, "w1:p1=running", "w1:p1=done", "w1:p1=running")
+	h.tracker.Title("w1:p1", "w1", "w1:t1", done(0))
+	h.tracker.Focused("w1", "w1:t1")
+	h.expectStates(t, "w1:p1=done", "w1:p1=")
+}
+
+func TestClosedPaneAndTabSetNoPaneState(t *testing.T) {
+	h := setup(t, nil)
+	h.tracker.Focused("w9", "w9:t1")
+	h.tracker.Title("w1:p1", "w1", "w1:t1", run("make"))
+	h.tracker.Title("w1:p2", "w1", "w1:t2", run("make"))
+	h.clock.fire()
+	h.tracker.Title("w1:p2", "w1", "w1:t2", done(0))
+	h.states = nil
+	h.tracker.PaneClosed("w1:p1")
+	h.tracker.TabClosed("w1", "w1:t2")
+	h.tracker.Focused("w1", "w1:t2")
+	h.expectStates(t)
+}
+
+func TestFinishedPanesArePrunedWhenTheirPaneOrWorkspaceCloses(t *testing.T) {
+	h := setup(t, nil)
+	h.tracker.Focused("w9", "w9:t1")
+	h.tracker.Title("w1:p1", "w1", "w1:t1", run("make a"))
+	h.tracker.Title("w2:p1", "w2", "w2:t1", run("make b"))
+	h.clock.fire()
+	h.tracker.Title("w1:p1", "w1", "w1:t1", done(0))
+	h.tracker.Title("w2:p1", "w2", "w2:t1", done(1))
+	h.states = nil
+	h.tracker.PaneClosed("w1:p1")
+	h.tracker.WorkspaceClosed("w2")
+	if len(h.tracker.finished) != 0 {
+		t.Errorf("finished = %v, want empty", h.tracker.finished)
+	}
+	h.tracker.Focused("w1", "w1:t1")
+	h.expectStates(t)
+}
+
+func TestShortRunKeepsTheDonePaneState(t *testing.T) {
+	h := setup(t, nil)
+	h.tracker.Focused("w9", "w9:t1")
+	h.tracker.Title("w1:p1", "w1", "w1:t1", run("make"))
+	h.clock.fire()
+	h.tracker.Title("w1:p1", "w1", "w1:t1", done(0))
+	h.tracker.Title("w1:p1", "w1", "w1:t1", run("ls"))
+	h.tracker.Title("w1:p1", "w1", "w1:t1", done(0))
+	h.expectStates(t, "w1:p1=running", "w1:p1=done")
+	h.tracker.Focused("w1", "w1:t1")
+	h.expectStates(t, "w1:p1=")
 }

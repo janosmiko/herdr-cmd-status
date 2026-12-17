@@ -79,6 +79,8 @@ type TrackerConfig struct {
 	Notification func(title, body string)
 	// Exit reports how a long run of a pane ended, noCode when unknown. Herdr Notch reads it.
 	Exit func(pane string, code int)
+	// PaneState sets a pane's run state for the tab bar of janosmiko/herdr: running, done or failed. "" clears it.
+	PaneState func(pane, state string)
 	// Done lists the workspaces that already show a finished icon.
 	Done []string
 }
@@ -102,15 +104,20 @@ type Tracker struct {
 	// stands for any tab, because an earlier watcher's icons have no tab.
 	done    map[string]map[string]bool
 	focused string // tab
+	// Panes that show done or failed until you see their tab.
+	finished map[string]place
 }
+
+type place struct{ workspace, tab string }
 
 // NewTracker returns a Tracker for cfg.
 func NewTracker(cfg TrackerConfig) *Tracker {
 	t := &Tracker{
-		cfg:     cfg,
-		panes:   map[string]*pane{},
-		running: map[string]map[string]bool{},
-		done:    map[string]map[string]bool{},
+		cfg:      cfg,
+		panes:    map[string]*pane{},
+		running:  map[string]map[string]bool{},
+		done:     map[string]map[string]bool{},
+		finished: map[string]place{},
 	}
 	for _, ws := range cfg.Done {
 		t.done[ws] = map[string]bool{"": true}
@@ -144,6 +151,8 @@ func (t *Tracker) start(paneID, workspace, tab, command string) {
 			t.running[workspace] = map[string]bool{}
 		}
 		t.running[workspace][paneID] = true
+		delete(t.finished, paneID)
+		t.cfg.PaneState(paneID, "running")
 		if len(t.done[workspace]) > 0 {
 			log.Printf("done: run clear ws=%s held=%v", workspace, t.done[workspace])
 		}
@@ -185,6 +194,10 @@ func (t *Tracker) finish(paneID string, code int, quiet bool) {
 		}
 		tokens = []string{mark}
 		clear = append(clear, other)
+		t.finished[paneID] = place{p.workspace, p.tab}
+		t.cfg.PaneState(paneID, mark)
+	} else if !quiet {
+		t.cfg.PaneState(paneID, "")
 	}
 	if showDone || len(clear) > 0 {
 		t.cfg.Tokens(p.workspace, tokens, clear)
@@ -217,6 +230,7 @@ func (t *Tracker) Title(paneID, workspace, tab, title string) {
 // PaneClosed drops the run of a closed pane.
 func (t *Tracker) PaneClosed(paneID string) {
 	t.finish(paneID, noCode, true)
+	delete(t.finished, paneID)
 }
 
 // TabClosed drops the runs of a closed tab, and its done icon, which no tab can clear now.
@@ -225,6 +239,11 @@ func (t *Tracker) TabClosed(workspace, tab string) {
 	for id, p := range t.panes {
 		if p.tab == tab {
 			t.finish(id, noCode, true)
+		}
+	}
+	for id, at := range t.finished {
+		if at.tab == tab {
+			delete(t.finished, id)
 		}
 	}
 	if tabs := t.done[workspace]; tabs[tab] {
@@ -249,6 +268,11 @@ func (t *Tracker) WorkspaceClosed(workspace string) {
 	}
 	delete(t.running, workspace)
 	delete(t.done, workspace)
+	for id, at := range t.finished {
+		if at.workspace == workspace {
+			delete(t.finished, id)
+		}
+	}
 }
 
 // Running returns the workspaces that show the running icon, sorted.
@@ -264,6 +288,12 @@ func (t *Tracker) Running() []string {
 // Focused handles a tab switch, which Herdr also sends for a workspace switch.
 func (t *Tracker) Focused(workspace, tab string) {
 	t.focused = tab
+	for id, at := range t.finished {
+		if at.tab == tab {
+			delete(t.finished, id)
+			t.cfg.PaneState(id, "")
+		}
+	}
 	tabs := t.done[workspace]
 	if !tabs[tab] && !tabs[""] {
 		if len(tabs) > 0 {

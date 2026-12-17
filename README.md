@@ -10,7 +10,7 @@ It works for local shells, over `ssh`, and inside VMs such as Lima.
 
 ## How it works
 
-The shell writes a mark into the terminal title when a command starts (`⏵ make build`) and when it ends (`⏹ 0 ~/project`). Herdr reads terminal titles from every pane, also through `ssh`. A small watcher process reads the title changes from Herdr's event stream and sets three workspace tokens. It also sets the pane token `cmd_exit` to the exit code of the pane's last long command, for [Herdr Notch](https://github.com/advpropsys/herdr-notch).
+The shell writes a mark into the terminal title when a command starts (`⏵ make build`) and when it ends (`⏹ 0 ~/project`). Herdr reads terminal titles from every pane, also through `ssh`. A small watcher process reads the title changes from Herdr's event stream and sets three workspace tokens. It also sets the pane token `cmd_exit` to the exit code of the pane's last long command, for [Herdr Notch](https://github.com/advpropsys/herdr-notch). The pane token `cmd_state` is `running`, `done` or `failed`, for the tab bar of [janosmiko/herdr](https://github.com/janosmiko/herdr).
 
 ## Requirements
 
